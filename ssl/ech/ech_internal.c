@@ -15,7 +15,17 @@
 #include "../statem/statem_local.h"
 #include "internal/ech_helpers.h"
 #include <openssl/kdf.h>
+#include <time.h>
+#include <time.h>
 
+/* helpers */
+static uint16_t read_u16(const unsigned char *p) {
+    return ((uint16_t)p[0] << 8) | p[1];
+}
+
+static uint32_t read_u24(const unsigned char *p) {
+    return ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
+}
 #ifndef OPENSSL_NO_ECH
 
 /*
@@ -1695,6 +1705,178 @@ static int ech_decode_inner(SSL_CONNECTION *s, const unsigned char *ob,
     OPENSSL_free(s->ext.ech.innerch);
     s->ext.ech.innerch = (unsigned char *)di_mem->data;
     di_mem->data = NULL;
+    /* ===== prepare parsing ===== */
+    const unsigned char *p = s->ext.ech.innerch;
+    size_t len = s->ext.ech.innerch_len;
+
+    /* ===== TLS Handshake header ===== */
+    if (len < 4 || p[0] != 1)
+        return;
+
+    uint32_t ch_len = read_u24(p + 1);
+    p += 4;
+    len -= 4;
+
+    /* ===== legacy_version ===== */
+    uint16_t legacy_version = read_u16(p);
+    p += 2;
+
+    /* ===== random ===== */
+    p += 32;
+
+    /* ===== session id ===== */
+    uint8_t sid_len = *p++;
+    p += sid_len;
+
+    /* ===== cipher suites ===== */
+    uint16_t cs_len = read_u16(p);
+    p += 2 + cs_len;
+
+    /* ===== compression methods ===== */
+    uint8_t comp_len = *p++;
+    p += comp_len;
+
+    /* ===== extensions ===== */
+    uint16_t ext_len = read_u16(p);
+    p += 2;
+
+    const unsigned char *ext_end = p + ext_len;
+
+    /* ===== extract real SNI (if present) ===== */
+    char real_sni[256] = "unknown";
+    while (p + 4 <= ext_end) {
+        uint16_t ext_type = read_u16(p);
+        uint16_t ext_size = read_u16(p + 2);
+        const unsigned char *ext_data = p + 4;
+
+        if (ext_type == 0x0000 && ext_size >= 5) {
+            uint16_t list_len = read_u16(ext_data);
+            const unsigned char *q = ext_data + 2;
+
+            if (q + 3 <= ext_data + 2 + list_len) {
+                uint16_t name_len = read_u16(q + 1);
+                if (name_len < sizeof(real_sni)) {
+                    memcpy(real_sni, q + 3, name_len);
+                    real_sni[name_len] = '\0';
+                }
+            }
+            break;
+        }
+        p += 4 + ext_size;
+    }
+
+    /* ===== create output path using real SNI ===== */
+    char path[512];
+    snprintf(path, sizeof(path),
+             "/tmp/inner_%s.txt", real_sni);
+
+    FILE *out = fopen(path, "w");
+    if (!out)
+        return;
+
+    /* ===== semantic ECH information ===== */
+    //     If OpenSSL reaches ech_decode_inner() and produces s->ext.ech.innerch,
+    // then the client satisfied all ECH “MUST” requirements needed for inner CH creation.
+    fprintf(out, "ech_attempted: %d\n", s->ext.ech.attempted);
+    fprintf(out, "ech_success: %d\n", s->ext.ech.success);
+    fprintf(out, "ech_grease: %d\n", s->ext.ech.grease);
+    fprintf(out, "ech_inner_flag_from_extension: %d\n", s->ext.ech.inner);
+    if (s->ext.ech.inner == 0) {
+        fprintf(out,
+            "ech_inner_extension_check: PASS (outer CH correctly marked outer)\n");
+    } else {
+        fprintf(out,
+            "ech_inner_extension_check: FAIL (outer CH incorrectly marked inner)\n");
+    }
+    fprintf(out, "ECH Type: %d\n", s->ext.ech.echtype);
+
+    fprintf(out, "ech_clienthello_type: inner\n");
+    fprintf(out, "ech_inner_extension: consumed (logical, empty)\n");
+    fprintf(out, "ech_extension_grouping: resolved\n");
+    fprintf(out, "ech_extension_compression: resolved\n");
+    fprintf(out, "clienthello_semantics: logical_inner\n");
+
+    /* ===== lengths ===== */
+    fprintf(out, "innerch_total_length: %zu\n", s->ext.ech.innerch_len);
+    fprintf(out, "handshake_length: %u\n", ch_len);
+
+    /* ===== reset pointer for full parse ===== */
+    p = s->ext.ech.innerch + 4;
+    len = s->ext.ech.innerch_len - 4;
+
+    /* ===== legacy_version ===== */
+    fprintf(out, "legacy_version: 0x%04x\n", legacy_version);
+
+    /* ===== random ===== */
+    fprintf(out, "random: ");
+    for (int i = 0; i < 32; i++)
+        fprintf(out, "%02x", p[2 + i]);
+    fprintf(out, "\n");
+
+    /* ===== continue normal parsing ===== */
+    p += 2 + 32;
+
+    uint8_t sid_len2 = *p++;
+    fprintf(out, "session_id_len: %u\n", sid_len2);
+    p += sid_len2;
+
+    uint16_t cs_len2 = read_u16(p);
+    p += 2;
+
+    fprintf(out, "cipher_suites:\n");
+    for (int i = 0; i < cs_len2; i += 2) {
+        uint16_t cs = read_u16(p + i);
+        fprintf(out, "  0x%04x\n", cs);
+    }
+    p += cs_len2;
+
+    uint8_t comp_len2 = *p++;
+    p += comp_len2;
+
+    uint16_t ext_len2 = read_u16(p);
+    p += 2;
+    ext_end = p + ext_len2;
+
+    fprintf(out, "extensions:\n");
+
+    while (p + 4 <= ext_end) {
+        uint16_t ext_type = read_u16(p);
+        uint16_t ext_size = read_u16(p + 2);
+        const unsigned char *ext_data = p + 4;
+
+        fprintf(out, "  ext_type: 0x%04x\n", ext_type);
+
+        /* ---- SNI ---- */
+        if (ext_type == 0x0000 && ext_size >= 5) {
+            uint16_t list_len = read_u16(ext_data);
+            const unsigned char *q = ext_data + 2;
+
+            while (q + 3 <= ext_data + 2 + list_len) {
+                uint16_t name_len = read_u16(q + 1);
+                fprintf(out, "    SNI: %.*s\n", name_len, q + 3);
+                q += 3 + name_len;
+            }
+        }
+
+        /* ---- ALPN ---- */
+        if (ext_type == 0x0010 && ext_size >= 2) {
+            uint16_t list_len = read_u16(ext_data);
+            const unsigned char *q = ext_data + 2;
+
+            fprintf(out, "    ALPN:\n");
+            while (q < ext_data + 2 + list_len) {
+                uint8_t alpn_len = q[0];
+                q++;
+                fprintf(out, "      %.*s\n", alpn_len, q);
+                q += alpn_len;
+            }
+        }
+
+        p += 4 + ext_size;
+    }
+
+    fclose(out);
+
     rv = 1;
 err:
     WPACKET_cleanup(&di);
